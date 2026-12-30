@@ -5,14 +5,35 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+import logging
+import os
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from pydantic import BaseModel
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
-import os
 from pathlib import Path
+
+from .auth import (
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    TeacherConfigError,
+    create_session_token,
+    load_teacher_config,
+    read_session_token,
+    verify_teacher_credentials,
+)
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
+
+logger = logging.getLogger(__name__)
+COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "").lower() in {"1", "true", "yes"}
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
 
 # Mount the static files directory
 current_dir = Path(__file__).parent
@@ -88,7 +109,97 @@ def get_activities():
     return activities
 
 
-@app.post("/activities/{activity_name}/signup")
+def get_current_teacher(request: Request):
+    try:
+        config = load_teacher_config()
+    except TeacherConfigError as exc:
+        logger.error("Teacher authentication configuration error: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher login is not configured correctly.",
+        ) from exc
+
+    username = read_session_token(
+        request.cookies.get(SESSION_COOKIE_NAME),
+        config["session_secret"],
+    )
+    if username is None or not any(
+        teacher["username"] == username for teacher in config["teachers"]
+    ):
+        raise HTTPException(status_code=401, detail="Teacher login required.")
+    return username
+
+
+@app.post("/auth/login")
+def login(credentials: LoginRequest, response: Response):
+    try:
+        config = load_teacher_config()
+    except TeacherConfigError as exc:
+        logger.error("Teacher authentication configuration error: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher login is not configured correctly.",
+        ) from exc
+
+    username = credentials.username.strip()
+    if not username or not verify_teacher_credentials(
+        username,
+        credentials.password,
+        config,
+    ):
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=create_session_token(username, config["session_secret"]),
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+        path="/",
+    )
+    return {"username": username}
+
+
+@app.get("/auth/me")
+def get_teacher_session(request: Request):
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    if not token:
+        return {"authenticated": False}
+
+    try:
+        config = load_teacher_config()
+    except TeacherConfigError as exc:
+        logger.error("Teacher authentication configuration error: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher login is not configured correctly.",
+        ) from exc
+
+    username = read_session_token(token, config["session_secret"])
+    if username is None or not any(
+        teacher["username"] == username for teacher in config["teachers"]
+    ):
+        return {"authenticated": False}
+    return {"authenticated": True, "username": username}
+
+
+@app.post("/auth/logout")
+def logout(response: Response):
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+        path="/",
+    )
+    return {"message": "Logged out."}
+
+
+@app.post(
+    "/activities/{activity_name}/signup",
+    dependencies=[Depends(get_current_teacher)],
+)
 def signup_for_activity(activity_name: str, email: str):
     """Sign up a student for an activity"""
     # Validate activity exists
@@ -110,7 +221,10 @@ def signup_for_activity(activity_name: str, email: str):
     return {"message": f"Signed up {email} for {activity_name}"}
 
 
-@app.delete("/activities/{activity_name}/unregister")
+@app.delete(
+    "/activities/{activity_name}/unregister",
+    dependencies=[Depends(get_current_teacher)],
+)
 def unregister_from_activity(activity_name: str, email: str):
     """Unregister a student from an activity"""
     # Validate activity exists
