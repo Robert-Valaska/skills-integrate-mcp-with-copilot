@@ -15,15 +15,30 @@ A super simple FastAPI application that allows students to view and sign up for 
    pip install fastapi uvicorn
    ```
 
-2. Run the application:
+2. Create a teacher account. The password is stored as a salted PBKDF2 hash in
+   an ignored local JSON file:
 
    ```
-   python app.py
+   python -m src.manage_teachers add teacher
    ```
 
-3. Open your browser and go to:
+3. Run the application from the repository root:
+
+   ```
+   uvicorn src.app:app --reload
+   ```
+
+4. Open your browser and go to:
    - API documentation: http://localhost:8000/docs
    - Alternative documentation: http://localhost:8000/redoc
+
+Only teachers who sign in can register or unregister students. Activity lists
+and participant names remain publicly viewable. Teacher sessions use an
+HTTP-only, SameSite cookie that expires after eight hours. Set
+`COOKIE_SECURE=true` when serving the app over HTTPS.
+
+Teacher credentials are stored in `src/teachers.json`, which is ignored by Git.
+To use a different location, set `TEACHER_CONFIG_PATH` to the JSON file path.
 
 ## API Endpoints
 
